@@ -1,0 +1,32 @@
+# Standalone-Betrieb auf einem Raspberry Pi (ausserhalb von Umbrel).
+#
+# Das Multi-Arch-Image wird von der GitHub-Pipeline auch fuer arm64 gebaut, du
+# musst auf dem Pi also NICHTS kompilieren — nur ziehen und starten. Auf dem
+# Pi 4 (Cortex-A72, ohne Crypto-Extension) nutzt die App automatisch den
+# 4-fach-NEON-Pfad; das Dashboard zeigt "C/NEON x4" als Backend.
+#
+#   docker compose -f docker-compose.raspi.yml up -d
+#   # Dashboard: http://<pi-ip>:8087
+#
+# Anders als unter Umbrel gibt es hier keinen app_proxy — der Dashboard-Port
+# wird direkt veroeffentlicht. Nur im vertrauten Heimnetz exponieren.
+services:
+  miner:
+    image: ghcr.io/cfrey-de/umbrelminer:1.0.5
+    restart: unless-stopped
+    stop_grace_period: 10s
+    ports:
+      - "8087:8080"          # Host-Port 8087 -> Dashboard im Container (8080)
+    environment:
+      BTC_ADDRESS: "YOUR_BTC_ADDRESS"   # eigene Auszahlungsadresse eintragen
+      WORKER_NAME: "raspi"
+      POOL_URL: "solo.ckpool.org"
+      POOL_PORT: "3333"
+      SUGGEST_DIFF: "1000"
+      # Leer = alle Kerne minus einer. Auf dem Pi ggf. bewusst kleiner halten,
+      # wenn ohne aktive Kuehlung gedrosselt wird (CPU-Temp im Dashboard).
+      THREADS: ""
+      WEB_PORT: "8080"
+      DATA_DIR: "/data"
+    volumes:
+      - ./raspi-data:/data

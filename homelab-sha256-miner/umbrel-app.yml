@@ -2,7 +2,7 @@ manifestVersion: 1
 id: homelab-sha256-miner
 category: bitcoin
 name: SHA-256d Solo-Miner
-version: "1.0.4"
+version: "1.0.5"
 tagline: Lern-Solo-Miner mit vollständigem Stratum-Client und Web-Dashboard
 description: >-
   Ein Lern- und Demonstrationsprojekt, das das komplette SHA-256d-Mining live

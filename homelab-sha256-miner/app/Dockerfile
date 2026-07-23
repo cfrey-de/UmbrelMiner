@@ -7,9 +7,9 @@ COPY minerlib.c .
 # Flags nicht — dort wird der portable skalare Pfad gebaut.
 RUN set -eux; arch="$(uname -m)"; \
     if [ "$arch" = "x86_64" ] || [ "$arch" = "i686" ] || [ "$arch" = "i386" ]; then \
-        gcc -O3 -msha -msse4.1 -mssse3 -fPIC -shared -o libminer.so minerlib.c; \
+        gcc -O3 -funroll-loops -msha -msse4.1 -mssse3 -fPIC -shared -o libminer.so minerlib.c; \
     else \
-        gcc -O3 -fPIC -shared -o libminer.so minerlib.c; \
+        gcc -O3 -funroll-loops -fPIC -shared -o libminer.so minerlib.c; \
     fi
 
 FROM python:3.12-slim

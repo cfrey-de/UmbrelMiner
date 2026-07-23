@@ -24,6 +24,17 @@
 #define MINER_X86 0
 #endif
 
+// ARM-NEON gibt es auf aarch64 als Baseline (und auf armv7 mit -mfpu=neon).
+// Der Raspberry Pi 4 (Cortex-A72) hat KEINE ARMv8-Crypto-Extension, also keine
+// sha256h-Befehle — daher hier kein SHA-NI-Aequivalent, sondern 4 Nonces
+// gleichzeitig in 128-Bit-NEON-Registern (vier parallele SHA-256-Zustaende).
+#if defined(__aarch64__) || (defined(__ARM_NEON) && __ARM_NEON)
+#define MINER_ARM_NEON 1
+#include <arm_neon.h>
+#else
+#define MINER_ARM_NEON 0
+#endif
+
 static const uint32_t K[64] = {
 0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
 0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -93,6 +104,17 @@ static void compress_ni(uint32_t st[8], const uint8_t data[64]){
 // Funktionszeiger, in miner_init() gesetzt
 static void (*compress_fn)(uint32_t[8], const uint8_t[64]) = compress_scalar;
 static int g_have_ni = 0;
+static int g_have_neon = 0;
+
+// NEON-Teil (Definitionen weiter unten) — hier vordeklariert, damit miner_init
+// und miner_search sie nutzen koennen.
+#if MINER_ARM_NEON
+static int neon_selftest(void);
+static int search_neon(const uint32_t *mid, const uint8_t *tail,
+                       const uint8_t *target32, uint32_t start, uint32_t stride,
+                       uint64_t count, uint32_t *found_nonce,
+                       uint64_t *hashes_done, int *best_zeros);
+#endif
 
 // SHA-NI per Funktionstest erkennen (robust auch in VMs, wo CPUID-Flag fehlt).
 // Rueckgabe: 1 wenn SHA-NI aktiv, 0 wenn Fallback.
@@ -108,7 +130,15 @@ int miner_init(void){
         if(st[0]==0xba7816bf){ compress_fn=compress_ni; g_have_ni=1; return 1; }
     }
 #endif
-    compress_fn=compress_scalar; g_have_ni=0; return 0;
+    compress_fn=compress_scalar; g_have_ni=0;
+#if MINER_ARM_NEON
+    // NEON ist auf aarch64 Baseline. Trotzdem erst gegen den skalaren Pfad
+    // verifizieren und nur bei bit-identischem Ergebnis aktivieren — dieselbe
+    // Vorsicht wie bei SHA-NI. Der eigentliche Rechenpfad bleibt der 4-fach-
+    // NEON-Code in search_neon; compress_fn (skalar) dient als Referenz.
+    g_have_neon = neon_selftest();
+#endif
+    return 0;
 }
 
 // Midstate aus den ersten 64 Header-Bytes berechnen (nonce-unabhaengig).
@@ -147,6 +177,26 @@ static inline int le_leq(const uint8_t h[32], const uint8_t t[32]){
     return 1;
 }
 
+// SHA-Zustand (8 Woerter) in die 32-Byte big-endian Ausgabe schreiben.
+static inline void state_to_out(const uint32_t st[8], uint8_t out[32]){
+    for(int i=0;i<8;i++){
+        out[4*i]=st[i]>>24; out[4*i+1]=st[i]>>16; out[4*i+2]=st[i]>>8; out[4*i+3]=st[i];
+    }
+}
+
+// Einen fertigen Hash pruefen: fuehrende Nullbits zaehlen (fuer die Anzeige)
+// und gegen das Target vergleichen. Von skalarem UND NEON-Pfad genutzt, damit
+// die (bereits verifizierte) Vergleichslogik garantiert identisch ist.
+static inline int check_out(const uint8_t out[32], const uint8_t target32[32], int *best){
+    int zeros=0;
+    for(int b=31;b>=0;b--){
+        if(out[b]==0){ zeros+=8; continue; }
+        uint8_t v=out[b]; while((v&0x80)==0){ zeros++; v<<=1; } break;
+    }
+    if(zeros>*best) *best=zeros;
+    return le_leq(out,target32);
+}
+
 // ---- Der Hotpath fuer Python ----
 // Durchsucht Nonces start, start+stride, start+2*stride, ... fuer bis zu
 // 'count' Versuche. target32 = 32-Byte big-endian Zielwert.
@@ -158,6 +208,12 @@ int miner_search(const uint32_t *mid, const uint8_t *tail,
                  uint32_t start, uint32_t stride, uint64_t count,
                  uint32_t *found_nonce, uint64_t *hashes_done,
                  int *best_zeros){
+#if MINER_ARM_NEON
+    // Auf ARM den 4-fach-NEON-Pfad nehmen, sofern verifiziert.
+    if(g_have_neon)
+        return search_neon(mid,tail,target32,start,stride,count,
+                           found_nonce,hashes_done,best_zeros);
+#endif
     uint8_t out[32];
     uint64_t done=0;
     int best=*best_zeros;
@@ -165,14 +221,7 @@ int miner_search(const uint32_t *mid, const uint8_t *tail,
     for(uint64_t i=0;i<count;i++){
         hash_one(mid,tail,(uint32_t)n,out);
         done++;
-        // fuehrende Nullbits der LE-Zahl = fuehrende Nullbytes/-bits ab out[31]
-        int zeros=0;
-        for(int b=31;b>=0;b--){
-            if(out[b]==0){ zeros+=8; continue; }
-            uint8_t v=out[b]; while((v&0x80)==0){ zeros++; v<<=1; } break;
-        }
-        if(zeros>best) best=zeros;
-        if(le_leq(out,target32)){
+        if(check_out(out,target32,&best)){
             *found_nonce=(uint32_t)n; *hashes_done=done; *best_zeros=best;
             return 1;
         }
@@ -202,3 +251,132 @@ int miner_selftest(void){
 }
 
 int miner_have_ni(void){ return g_have_ni; }
+
+// ============================================================================
+//  4-fach-NEON-Pfad (ARM, ohne Crypto-Extension — z. B. Raspberry Pi 4)
+// ----------------------------------------------------------------------------
+//  Rechnet vier SHA-256d ueber vier Nonces gleichzeitig: jedes 32-Bit-Wort des
+//  Zustands liegt als uint32x4_t vor, eine Lane pro Nonce. Der teure Teil (die
+//  je 64 Kompressionsrunden) laeuft damit vierfach parallel in NEON-Registern.
+//  Der Vergleich pro Lane nutzt dieselbe check_out()-Logik wie der Skalarpfad.
+// ============================================================================
+#if MINER_ARM_NEON
+
+// Rotate-right elementweise: (x>>n) | (x<<(32-n)) via Shift-Right-and-Insert.
+#define ROR4(x,n)  vsriq_n_u32(vshlq_n_u32((x),(32-(n))),(x),(n))
+#define SHR4(x,n)  vshrq_n_u32((x),(n))
+#define XOR3(a,b,c) veorq_u32(veorq_u32((a),(b)),(c))
+#define BS04(x) XOR3(ROR4(x,2),ROR4(x,13),ROR4(x,22))
+#define BS14(x) XOR3(ROR4(x,6),ROR4(x,11),ROR4(x,25))
+#define SS04(x) XOR3(ROR4(x,7),ROR4(x,18),SHR4(x,3))
+#define SS14(x) XOR3(ROR4(x,17),ROR4(x,19),SHR4(x,10))
+#define CH4(x,y,z)  veorq_u32(vandq_u32((x),(y)),vbicq_u32((z),(x)))       // (x&y)^(~x&z)
+#define MAJ4(x,y,z) XOR3(vandq_u32((x),(y)),vandq_u32((x),(z)),vandq_u32((y),(z)))
+#define ADD2(a,b)     vaddq_u32((a),(b))
+#define ADD4(a,b,c,d) vaddq_u32(vaddq_u32((a),(b)),vaddq_u32((c),(d)))
+
+// Eine SHA-256-Kompression 4-fach: Startzustand st (fuer alle Lanes gleich,
+// wird gebroadcastet), 16 Eingabewoerter (je Lane verschieden) -> 8 Ausgaben.
+static void compress4(const uint32_t st[8], const uint32x4_t in[16], uint32x4_t out[8]){
+    uint32x4_t w[64];
+    for(int i=0;i<16;i++) w[i]=in[i];
+    for(int i=16;i<64;i++)
+        w[i]=ADD4(SS14(w[i-2]), w[i-7], SS04(w[i-15]), w[i-16]);
+    uint32x4_t a=vdupq_n_u32(st[0]),b=vdupq_n_u32(st[1]),c=vdupq_n_u32(st[2]),
+               d=vdupq_n_u32(st[3]),e=vdupq_n_u32(st[4]),f=vdupq_n_u32(st[5]),
+               g=vdupq_n_u32(st[6]),h=vdupq_n_u32(st[7]);
+    for(int i=0;i<64;i++){
+        uint32x4_t t1=ADD4(h, BS14(e), CH4(e,f,g), ADD2(vdupq_n_u32(K[i]), w[i]));
+        uint32x4_t t2=ADD2(BS04(a), MAJ4(a,b,c));
+        h=g; g=f; f=e; e=ADD2(d,t1); d=c; c=b; b=a; a=ADD2(t1,t2);
+    }
+    out[0]=ADD2(a,vdupq_n_u32(st[0])); out[1]=ADD2(b,vdupq_n_u32(st[1]));
+    out[2]=ADD2(c,vdupq_n_u32(st[2])); out[3]=ADD2(d,vdupq_n_u32(st[3]));
+    out[4]=ADD2(e,vdupq_n_u32(st[4])); out[5]=ADD2(f,vdupq_n_u32(st[5]));
+    out[6]=ADD2(g,vdupq_n_u32(st[6])); out[7]=ADD2(h,vdupq_n_u32(st[7]));
+}
+
+// Vier vollstaendige SHA-256d fuer vier Nonces. mid = Midstate (Zustand nach
+// dem ersten Header-Block, fuer alle gleich), tail = 16-Byte-Tail (Bytes 12-15
+// = Nonce-Platzhalter). nonces[4] -> outs[4][32] (big-endian SHA-Ausgabe).
+static void neon_hash4(const uint32_t mid[8], const uint8_t tail[16],
+                       const uint32_t nonces[4], uint8_t outs[4][32]){
+    // Konstante Woerter des zweiten Header-Blocks (big-endian gelesen, wie im
+    // Skalarpfad). Nur w[3] (Nonce) unterscheidet sich pro Lane.
+    uint32_t t0=((uint32_t)tail[0]<<24)|((uint32_t)tail[1]<<16)|((uint32_t)tail[2]<<8)|tail[3];
+    uint32_t t1=((uint32_t)tail[4]<<24)|((uint32_t)tail[5]<<16)|((uint32_t)tail[6]<<8)|tail[7];
+    uint32_t t2=((uint32_t)tail[8]<<24)|((uint32_t)tail[9]<<16)|((uint32_t)tail[10]<<8)|tail[11];
+    uint32_t nb[4];
+    for(int k=0;k<4;k++) nb[k]=__builtin_bswap32(nonces[k]); // LE-Nonce, BE gelesen
+
+    uint32x4_t w1[16];
+    w1[0]=vdupq_n_u32(t0); w1[1]=vdupq_n_u32(t1); w1[2]=vdupq_n_u32(t2);
+    w1[3]=vld1q_u32(nb);
+    w1[4]=vdupq_n_u32(0x80000000u);
+    for(int i=5;i<15;i++) w1[i]=vdupq_n_u32(0);
+    w1[15]=vdupq_n_u32(0x00000280u);                 // Laenge 640 Bit = 80 Byte
+    uint32x4_t dg[8]; compress4(mid,w1,dg);
+
+    // Zweiter Hash: Eingabe = 32-Byte-Digest des ersten (dg sind direkt die
+    // big-endian Woerter), plus Padding auf 32 Byte.
+    uint32x4_t w2[16];
+    for(int i=0;i<8;i++) w2[i]=dg[i];
+    w2[8]=vdupq_n_u32(0x80000000u);
+    for(int i=9;i<15;i++) w2[i]=vdupq_n_u32(0);
+    w2[15]=vdupq_n_u32(0x00000100u);                 // Laenge 256 Bit = 32 Byte
+    uint32x4_t fin[8]; compress4(H0,w2,fin);
+
+    uint32_t fs[8][4];
+    for(int i=0;i<8;i++) vst1q_u32(fs[i],fin[i]);
+    for(int k=0;k<4;k++){
+        uint32_t st2[8]; for(int i=0;i<8;i++) st2[i]=fs[i][k];
+        state_to_out(st2,outs[k]);
+    }
+}
+
+static int search_neon(const uint32_t *mid, const uint8_t *tail,
+                       const uint8_t *target32, uint32_t start, uint32_t stride,
+                       uint64_t count, uint32_t *found_nonce,
+                       uint64_t *hashes_done, int *best_zeros){
+    uint64_t done=0; int best=*best_zeros; uint64_t n=start;
+    while(done<count){
+        int want=(int)((count-done<4)?(count-done):4);
+        uint32_t ns[4]={0,0,0,0}, lanes[4]={0,0,0,0}; int nl=0;
+        for(int k=0;k<want;k++){
+            if(n>0xffffffffULL) break;
+            lanes[k]=(uint32_t)n; ns[k]=(uint32_t)n; n+=stride; nl++;
+        }
+        if(nl==0) break;
+        uint8_t outs[4][32];
+        neon_hash4(mid,tail,ns,outs);
+        for(int k=0;k<nl;k++){
+            done++;
+            if(check_out(outs[k],target32,&best)){
+                *found_nonce=lanes[k]; *hashes_done=done; *best_zeros=best;
+                return 1;
+            }
+        }
+        if(n>0xffffffffULL) break;
+    }
+    *hashes_done=done; *best_zeros=best; return 0;
+}
+
+// NEON gegen den skalaren Pfad verifizieren: fuer mehrere Nonces muessen beide
+// bit-identische Hashes liefern, sonst wird NEON NICHT aktiviert.
+static int neon_selftest(void){
+    uint8_t hdr[80];
+    for(int i=0;i<80;i++) hdr[i]=(uint8_t)(i*7u+1u);
+    uint32_t mid[8]; memcpy(mid,H0,32); compress_scalar(mid,hdr);
+    uint8_t tail[16]; memcpy(tail,hdr+64,16);
+    const uint32_t ns[4]={0x00000000u,0x11223344u,0xaabbccddu,0xfffffffeu};
+    uint8_t no[4][32]; neon_hash4(mid,tail,ns,no);
+    for(int k=0;k<4;k++){
+        uint8_t so[32]; hash_one(mid,tail,ns[k],so);   // Referenz (skalar)
+        if(memcmp(so,no[k],32)!=0) return 0;
+    }
+    return 1;
+}
+
+#endif // MINER_ARM_NEON
+
+int miner_have_neon(void){ return g_have_neon; }

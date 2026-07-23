@@ -11,7 +11,7 @@
 #  einen Block. Der Wert liegt im Sichtbarmachen des kompletten Ablaufs.
 # ============================================================================
 
-import os, sys, json, socket, time, struct, hashlib, threading, binascii, ctypes
+import os, sys, json, socket, time, struct, hashlib, threading, binascii, ctypes, html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ------------------------------- C-Library (Hotpath) -----------------------
@@ -19,8 +19,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # Faellt automatisch auf reines Python zurueck, falls die Library fehlt.
 LIB = None
 LIB_HAS_NI = False
+LIB_HAS_NEON = False
 def _load_lib():
-    global LIB, LIB_HAS_NI
+    global LIB, LIB_HAS_NI, LIB_HAS_NEON
     here = os.path.dirname(os.path.abspath(__file__))
     for name in ("libminer.so", os.path.join(here, "libminer.so"), "/app/libminer.so"):
         try:
@@ -43,8 +44,17 @@ def _load_lib():
                 continue
         except Exception:
             continue
+        # miner_have_neon gibt es erst ab der ARM-NEON-Version — aeltere .so
+        # ohne das Symbol duerfen nicht scheitern.
+        neon = 0
+        try:
+            lib.miner_have_neon.restype = ctypes.c_int
+            neon = lib.miner_have_neon()
+        except AttributeError:
+            pass
         LIB = lib
         LIB_HAS_NI = bool(ni)
+        LIB_HAS_NEON = bool(neon)
         return
 _load_lib()
 
@@ -58,7 +68,9 @@ def default_config():
         "pool_port":   int(os.environ.get("POOL_PORT", "3333")),
         "btc_address": os.environ.get("BTC_ADDRESS", "").strip(),
         "worker_name": os.environ.get("WORKER_NAME", "umbrel").strip(),
-        "threads":     int(os.environ.get("THREADS") or (os.cpu_count() or 1)),
+        # Ohne Vorgabe einen Kern fuer Dashboard/OS frei lassen — gerade auf
+        # schwacher Hardware (Raspi) laeuft die Web-UI sonst zaeh.
+        "threads":     int(os.environ.get("THREADS") or max(1, (os.cpu_count() or 1) - 1)),
         "suggest_diff": float(os.environ.get("SUGGEST_DIFF", "1000") or 0),
         "mining_on":   True,
     }
@@ -71,17 +83,29 @@ def load_config():
         cfg.update({k: saved[k] for k in cfg if k in saved})
     except Exception:
         pass
-    cfg["threads"]   = max(1, min(256, int(cfg["threads"])))
-    cfg["pool_port"] = int(cfg["pool_port"])
+    # Konvertierungen mit absichern: eine von Hand kaputteditierte config.json
+    # (z. B. "threads": "abc") darf die App beim Start nicht in eine
+    # Restart-Schleife schicken — dann lieber auf die Defaults zurueckfallen.
+    d = default_config()
+    try: cfg["threads"] = max(1, min(256, int(cfg["threads"])))
+    except (TypeError, ValueError): cfg["threads"] = d["threads"]
+    try: cfg["pool_port"] = int(cfg["pool_port"])
+    except (TypeError, ValueError): cfg["pool_port"] = d["pool_port"]
     try: cfg["suggest_diff"] = max(0.0, float(cfg["suggest_diff"]))
-    except Exception: cfg["suggest_diff"] = 0.0
+    except (TypeError, ValueError): cfg["suggest_diff"] = d["suggest_diff"]
     return cfg
 
 def save_config(cfg):
+    # Atomar schreiben: erst in eine Temp-Datei, dann per os.replace() an ihren
+    # Platz. So bleibt bei Stromausfall mitten im Schreiben nie eine halbe
+    # config.json zurueck — entweder die alte oder die neue, nie ein Fragment.
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
-        with open(CONFIG_PATH, "w") as f:
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w") as f:
             json.dump(cfg, f, indent=2)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, CONFIG_PATH)
     except Exception as e:
         log(f"Konnte Config nicht speichern: {e}")
 
@@ -268,7 +292,11 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
         merkle_root = build_coinbase_and_merkle(job, en1, extranonce2)
         ntime = int(job["ntime"], 16)
         share_target = target_from_difficulty(diff)
-        target_be = share_target.to_bytes(32, "big")  # fuer C-Lib
+        # Fuer die C-Lib: Target im selben Byte-Layout, in dem le_leq() die
+        # SHA-Ausgabe als little-endian Zahl liest (Index 31 = hoechstwertiges
+        # Byte) — also little-endian. Mit "big" (frueherer Bug) verglich die
+        # C-Lib gegen ein byteverdrehtes Target und fand praktisch nie Shares.
+        target_le = share_target.to_bytes(32, "little")
         cur_job = job["job_id"]; step = max(1, nthreads)
 
         if LIB is not None:
@@ -287,19 +315,31 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
             found = ctypes.c_uint32(0); hd = ctypes.c_uint64(0)
             bz = ctypes.c_int(0)
             nonce = worker_id
-            CHUNK = 200000   # Hashes pro C-Aufruf, dann zurueck zu Python
+            # Hashes pro C-Aufruf. Adaptiv nachgeregelt, sodass ein Aufruf ~0,3 s
+            # dauert: schnelle Backends (SHA-NI) wuerden bei festem CHUNK zu oft
+            # nach Python zuruecklaufen (Overhead), langsame (Raspi-Skalar)
+            # reagierten zu traege auf Job-Wechsel. Grenzen halten es gutmuetig.
+            CHUNK = 200000
+            CHUNK_MIN, CHUNK_MAX, TARGET_DT = 50000, 8000000, 0.3
             while not stop_evt.is_set():
                 with strat.lock:
                     if strat.job is None or strat.job["job_id"] != cur_job: break
-                hit = LIB.miner_search(mid, tail16, target_be,
-                                       nonce, step, CHUNK,
+                t0 = time.time()
+                cur_chunk = CHUNK
+                hit = LIB.miner_search(mid, tail16, target_le,
+                                       nonce, step, cur_chunk,
                                        ctypes.byref(found), ctypes.byref(hd),
                                        ctypes.byref(bz))
+                dt = time.time() - t0
                 done = hd.value
+                # CHUNK sanft Richtung Zieldauer ziehen (gleitender Mittelwert).
+                if dt > 0.001:
+                    ideal = cur_chunk * (TARGET_DT / dt)
+                    CHUNK = int(max(CHUNK_MIN, min(CHUNK_MAX, 0.5 * cur_chunk + 0.5 * ideal)))
                 with STATE_LOCK:
                     if bz.value > STATE["best_share_zeros"]:
                         STATE["best_share_zeros"] = bz.value
-                    STATE["_thr"][worker_id] = done / max(1e-6, (time.time()-last_report))
+                    STATE["_thr"][worker_id] = done / max(1e-6, dt)
                     STATE["hashrate"] = sum(STATE["_thr"].values())
                 last_report = time.time()
                 if hit:
@@ -315,7 +355,7 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
                         log(f"Submit-Fehler: {e}")
                     nonce = w + step   # hinter dem Treffer weitersuchen
                 else:
-                    nonce += step * CHUNK
+                    nonce += step * cur_chunk
                 if nonce > 0xffffffff:
                     en2_round += 1; break
         else:
@@ -431,7 +471,12 @@ class Controller(threading.Thread):
         try:
             while strat is self.strat and not self._stopall.is_set():
                 for msg in strat.recv_lines():
-                    strat.handle(msg)
+                    # Eine einzelne unerwartete/kaputte Pool-Nachricht darf nicht
+                    # die ganze Verbindung killen (sonst unnoetiger Reconnect).
+                    try:
+                        strat.handle(msg)
+                    except Exception as e:
+                        log(f"Nachricht ignoriert ({e}): {str(msg)[:120]}")
         except Exception as e:
             # Nur reagieren, wenn das noch die AKTUELLE Verbindung ist. Beim
             # Verbindungswechsel stirbt der alte rx-Thread erst, nachdem die
@@ -445,94 +490,121 @@ class Controller(threading.Thread):
 CONTROLLER = Controller()
 
 # ------------------------------- Web-Dashboard ------------------------------
+# Statisches Grundgeruest. Die Live-Werte (Karten, Log, Status) traegt der
+# Browser nach — per Server-Sent-Events (SSE) statt die ganze Seite neu zu
+# laden. Das spart auf schwacher Hardware (Raspi) Rechenzeit und macht das
+# Flackern und den Fokus-Workaround von frueher ueberfluessig. Nur die
+# Formularfelder werden einmalig serverseitig vorbelegt (@TOKEN@), damit
+# laufende Eingaben nicht von Updates ueberschrieben werden.
 PAGE = """<!doctype html><html lang=de><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
 <title>ckpool Solo-Miner</title>
 <style>
- body{{font-family:system-ui,sans-serif;background:#0f1115;color:#e6e6e6;margin:0;padding:24px}}
- h1{{font-size:20px;margin:0 0 4px}} .sub{{color:#8a8f98;font-size:13px;margin-bottom:16px}}
- .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}}
- .card{{background:#181b22;border:1px solid #262b34;border-radius:10px;padding:14px}}
- .k{{color:#8a8f98;font-size:12px;text-transform:uppercase;letter-spacing:.04em}}
- .v{{font-size:22px;font-weight:600;margin-top:6px}}
- .ok{{color:#4ade80}} .no{{color:#f87171}}
- form{{background:#181b22;border:1px solid #262b34;border-radius:10px;padding:16px;margin-bottom:18px}}
- label{{display:block;font-size:12px;color:#8a8f98;margin:10px 0 4px}}
- input{{background:#0f1115;border:1px solid #2b313c;color:#e6e6e6;border-radius:7px;
-        padding:8px 10px;font-size:14px;width:100%;box-sizing:border-box}}
- .row{{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}}
- button{{margin-top:14px;background:#2563eb;color:#fff;border:0;border-radius:8px;
-         padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer}}
- button.stop{{background:#b91c1c}}
- .warn{{background:#2a1f10;border:1px solid #4a3410;color:#f5c26b;border-radius:10px;
-        padding:12px;font-size:13px;margin-bottom:18px}}
- .log{{background:#181b22;border:1px solid #262b34;border-radius:10px;padding:14px;
+ body{font-family:system-ui,sans-serif;background:#0f1115;color:#e6e6e6;margin:0;padding:24px}
+ h1{font-size:20px;margin:0 0 4px} .sub{color:#8a8f98;font-size:13px;margin-bottom:16px}
+ .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
+ .card{background:#181b22;border:1px solid #262b34;border-radius:10px;padding:14px}
+ .k{color:#8a8f98;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+ .v{font-size:22px;font-weight:600;margin-top:6px}
+ .ok{color:#4ade80} .no{color:#f87171}
+ form{background:#181b22;border:1px solid #262b34;border-radius:10px;padding:16px;margin-bottom:18px}
+ label{display:block;font-size:12px;color:#8a8f98;margin:10px 0 4px}
+ input{background:#0f1115;border:1px solid #2b313c;color:#e6e6e6;border-radius:7px;
+        padding:8px 10px;font-size:14px;width:100%;box-sizing:border-box}
+ .row{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
+ button{margin-top:14px;background:#2563eb;color:#fff;border:0;border-radius:8px;
+         padding:10px 16px;font-size:14px;font-weight:600;cursor:pointer}
+ button.stop{background:#b91c1c}
+ .warn{background:#2a1f10;border:1px solid #4a3410;color:#f5c26b;border-radius:10px;
+        padding:12px;font-size:13px;margin-bottom:18px}
+ .log{background:#181b22;border:1px solid #262b34;border-radius:10px;padding:14px;
        font-family:ui-monospace,monospace;font-size:12px;line-height:1.6;
-       max-height:280px;overflow:auto;white-space:pre-wrap}}
- .flex{{display:flex;gap:10px;align-items:center;flex-wrap:wrap}}
+       max-height:280px;overflow:auto;white-space:pre-wrap}
+ .flex{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+ #live{color:#8a8f98;font-size:12px;margin-left:auto}
 </style></head><body>
 <h1>SHA-256d Solo-Miner</h1>
-<div class=sub>{minestate} &nbsp;|&nbsp; Pool: {pool} &nbsp;|&nbsp; {addr}</div>
+<div class=sub><span id=minestate></span> &nbsp;|&nbsp; Pool: <span id=pool></span> &nbsp;|&nbsp; <span id=addr></span></div>
 <div class=warn>Lernprojekt: Auf echter Bitcoin-Difficulty ist ein Blockfund mit CPU praktisch ausgeschlossen.</div>
 
 <div class=grid>
- <div class=card><div class=k>Verbindung</div><div class="v {ccls}">{conn}</div></div>
- <div class=card><div class=k>Backend</div><div class=v style="font-size:16px">{backend}</div></div>
- <div class=card><div class=k>Hashrate</div><div class=v>{hr}</div></div>
- <div class=card><div class=k>Aktive Threads</div><div class=v>{athreads}</div></div>
- <div class=card><div class=k>Difficulty</div><div class=v>{diff}</div></div>
- <div class=card><div class=k>Shares akz.</div><div class=v>{acc}</div></div>
- <div class=card><div class=k>Shares abg.</div><div class=v>{rej}</div></div>
- <div class=card><div class=k>Beste Nullbits</div><div class=v>{best}</div></div>
- <div class=card><div class=k>Laufzeit</div><div class=v>{up}</div></div>
+ <div class=card><div class=k>Verbindung</div><div id=conn class="v">-</div></div>
+ <div class=card><div class=k>Backend</div><div id=backend class=v style="font-size:16px">-</div></div>
+ <div class=card><div class=k>Hashrate</div><div id=hr class=v>-</div></div>
+ <div class=card><div class=k>Aktive Threads</div><div id=athreads class=v>-</div></div>
+ <div class=card><div class=k>Difficulty</div><div id=diff class=v>-</div></div>
+ <div class=card><div class=k>Shares akz.</div><div id=acc class=v>-</div></div>
+ <div class=card><div class=k>Shares abg.</div><div id=rej class=v>-</div></div>
+ <div class=card><div class=k>Beste Nullbits</div><div id=best class=v>-</div></div>
+ <div class=card><div class=k>CPU-Temp</div><div id=temp class=v>-</div></div>
+ <div class=card><div class=k>Laufzeit</div><div id=up class=v>-</div></div>
 </div>
 
 <form onsubmit="return save(event)">
  <div class=flex>
-   <button type=button class="{togcls}" onclick="toggle()">{togtxt}</button>
-   <span style="color:#8a8f98;font-size:13px">Mining {onoff}</span>
+   <button type=button id=togbtn onclick="toggle()">-</button>
+   <span style="color:#8a8f98;font-size:13px">Mining <span id=onoff></span></span>
+   <span id=live>&#9679; live</span>
  </div>
  <div class=row>
-   <div><label>Threads (1-{maxthreads})</label>
-     <input id=threads type=number min=1 max={maxthreads} value="{threads}"></div>
+   <div><label>Threads (1-@MAXTHREADS@)</label>
+     <input id=threads type=number min=1 max=@MAXTHREADS@ value="@THREADS@"></div>
    <div><label>Worker-Name</label>
-     <input id=worker value="{worker}"></div>
+     <input id=worker value="@WORKER@"></div>
  </div>
  <label>BTC-Adresse (Stratum-Benutzer)</label>
- <input id=btc value="{btc}">
+ <input id=btc value="@BTC@">
  <div class=row>
-   <div><label>Pool-Host</label><input id=poolurl value="{poolurl}"></div>
-   <div><label>Pool-Port</label><input id=poolport type=number value="{poolport}"></div>
+   <div><label>Pool-Host</label><input id=poolurl value="@POOLURL@"></div>
+   <div><label>Pool-Port</label><input id=poolport type=number value="@POOLPORT@"></div>
  </div>
  <label>Wunsch-Difficulty (0 = Pool entscheiden lassen; Pool kann nach oben begrenzen)</label>
- <input id=suggestdiff type=number min=0 step=any value="{suggestdiff}">
+ <input id=suggestdiff type=number min=0 step=any value="@SUGGESTDIFF@">
  <button type=submit>Einstellungen speichern &amp; anwenden</button>
  <span id=msg style="margin-left:12px;color:#4ade80;font-size:13px"></span>
 </form>
 
-<div class=log>{log}</div>
+<div id=log class=log>(verbinde ...)</div>
 
 <script>
-async function save(e){{
+function set(id,v){var el=document.getElementById(id); if(el&&el.textContent!==v)el.textContent=v;}
+function apply(d){
+  set('minestate',d.minestate); set('pool',d.pool); set('addr',d.addr);
+  set('conn',d.conn); var c=document.getElementById('conn'); if(c)c.className='v '+(d.connected?'ok':'no');
+  set('backend',d.backend); set('hr',d.hr); set('athreads',d.athreads);
+  set('diff',d.diff); set('acc',d.acc); set('rej',d.rej); set('best',d.best); set('temp',d.temp); set('up',d.up);
+  set('onoff',d.onoff);
+  var b=document.getElementById('togbtn'); if(b){b.textContent=d.mining_on?'Stoppen':'Starten'; b.className=d.mining_on?'stop':'';}
+  set('log',d.log);
+}
+async function save(e){
   e.preventDefault();
-  const body={{
+  const body={
     threads:parseInt(document.getElementById('threads').value),
     worker_name:document.getElementById('worker').value,
     btc_address:document.getElementById('btc').value,
     pool_url:document.getElementById('poolurl').value,
     pool_port:parseInt(document.getElementById('poolport').value),
     suggest_diff:parseFloat(document.getElementById('suggestdiff').value)
-  }};
-  const r=await fetch('/api/config',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}});
+  };
+  const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   document.getElementById('msg').textContent = r.ok ? 'Gespeichert.' : 'Fehler.';
-  setTimeout(()=>location.reload(),800);
+  setTimeout(()=>{document.getElementById('msg').textContent='';},2000);
   return false;
-}}
-async function toggle(){{
-  await fetch('/api/toggle',{{method:'POST'}});
-  setTimeout(()=>location.reload(),400);
-}}
-setInterval(()=>{{if(!/INPUT/.test(document.activeElement.tagName))location.reload();}},4000);
+}
+async function toggle(){ await fetch('/api/toggle',{method:'POST'}); }
+// Bevorzugt SSE (kein Neuladen). Faellt automatisch auf Polling zurueck, falls
+// der EventSource-Stream nicht durchkommt (z. B. wenn ein Proxy ihn puffert).
+var live=document.getElementById('live');
+function startPoll(){
+  live.textContent='auto-refresh';
+  setInterval(async()=>{try{const r=await fetch('/api/view');apply(await r.json());}catch(_){}} ,3000);
+}
+if(window.EventSource){
+  var es=new EventSource('/api/events'), ok=false;
+  es.onmessage=function(e){ok=true;try{apply(JSON.parse(e.data));}catch(_){}} ;
+  es.onerror=function(){if(!ok){es.close();startPoll();}};
+}else{ startPoll(); }
 </script>
 </body></html>"""
 
@@ -541,6 +613,75 @@ def fmt_hr(hs):
         if hs < 1000: return f"{hs:.1f} {u}"
         hs/=1000
     return f"{hs:.1f} TH/s"
+
+# CPU-Temperatur (v. a. fuer Raspi interessant): Dauerlast auf allen Kernen
+# drosselt einen ungekuehlten Pi ab ~80 C. Die Standard-Thermal-Zone reicht als
+# grobe Anzeige; ist keine vorhanden (viele x86-Container), wird nichts gezeigt.
+_TEMP_PATHS = ("/sys/class/thermal/thermal_zone0/temp",)
+def read_cpu_temp():
+    for p in _TEMP_PATHS:
+        try:
+            with open(p) as f:
+                milli = int(f.read().strip())
+            return milli / 1000.0 if milli > 1000 else float(milli)
+        except Exception:
+            continue
+    return None
+
+def diff_from_zeros(z):
+    # Naeherung: Difficulty-1-Target entspricht ~32 fuehrenden Nullbits; jedes
+    # weitere Nullbit verdoppelt die Difficulty grob. Auf Faktor 2 genau, weil
+    # die Bits unterhalb des Nullblocks ignoriert werden — reicht als Gefuehl
+    # dafuer, "wie gut" der beste bisher gesehene Hash war.
+    if not z or z < 32: return 0.0
+    return 2.0 ** (z - 32)
+
+def fmt_diff(d):
+    if d <= 0: return "-"
+    for u in ["", "k", "M", "G", "T", "P"]:
+        if d < 1000: return (f"{d:.2f}" if not u else f"{d:.1f}{u}")
+        d /= 1000
+    return f"{d:.1f}E"
+
+def state_view():
+    with STATE_LOCK: s = {k: v for k, v in STATE.items() if k != "_thr"}
+    with CONFIG_LOCK: c = dict(CONFIG)
+    up = int(time.time() - s["started"])
+    z = s["best_share_zeros"]
+    return {
+        "minestate": "Mining laeuft" if c["mining_on"] else "Mining pausiert",
+        "mining_on": bool(c["mining_on"]),
+        "onoff": "ein" if c["mining_on"] else "aus",
+        "pool": f'{c["pool_url"]}:{c["pool_port"]}',
+        "addr": (c["btc_address"] or "(keine Adresse)") + "." + c["worker_name"],
+        "connected": bool(s["connected"]),
+        "conn": "verbunden" if s["connected"] else "getrennt",
+        "backend": s.get("backend", "?"),
+        "hr": fmt_hr(s["hashrate"]),
+        "athreads": s["active_threads"],
+        "diff": f'{s["difficulty"]:.0f}' if s["difficulty"] else "-",
+        "acc": s["shares_accepted"], "rej": s["shares_rejected"],
+        "best": (f"{z} (≈ Diff {fmt_diff(diff_from_zeros(z))})" if z else "0"),
+        "up": f"{up//3600}h {up%3600//60}m {up%60}s",
+        "temp": (f"{t:.0f} °C" if (t := read_cpu_temp()) is not None else "—"),
+        "log": "\n".join(reversed(s["log"])) or "(warte auf Ereignisse)",
+    }
+
+def render_page():
+    with CONFIG_LOCK: c = dict(CONFIG)
+    tokens = {
+        "@MAXTHREADS@": str(os.cpu_count() or 1),
+        "@THREADS@":    str(c["threads"]),
+        "@WORKER@":     html.escape(str(c["worker_name"]), quote=True),
+        "@BTC@":        html.escape(str(c["btc_address"]), quote=True),
+        "@POOLURL@":    html.escape(str(c["pool_url"]), quote=True),
+        "@POOLPORT@":   str(c["pool_port"]),
+        "@SUGGESTDIFF@": ("%g" % c.get("suggest_diff", 0)),
+    }
+    page = PAGE
+    for k, v in tokens.items():
+        page = page.replace(k, v)
+    return page
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
@@ -583,44 +724,47 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404,{"error":"not found"})
 
     def do_GET(self):
+        # Rohzustand (Kompatibilitaet); fuer die UI ist /api/view die Quelle.
         if self.path=="/api/state":
             with STATE_LOCK: s={k:v for k,v in STATE.items() if k!="_thr"}
             with CONFIG_LOCK: s["config"]=dict(CONFIG)
             return self._json(200,s)
-        with STATE_LOCK: s=dict(STATE)
-        with CONFIG_LOCK: c=dict(CONFIG)
-        up=int(time.time()-s["started"])
-        html=PAGE.format(
-            minestate=("Mining laeuft" if c["mining_on"] else "Mining pausiert"),
-            pool=f'{c["pool_url"]}:{c["pool_port"]}',
-            addr=(c["btc_address"] or "(keine Adresse)")+"."+c["worker_name"],
-            conn="verbunden" if s["connected"] else "getrennt",
-            ccls="ok" if s["connected"] else "no",
-            backend=s.get("backend","?"),
-            hr=fmt_hr(s["hashrate"]), athreads=s["active_threads"],
-            diff=f'{s["difficulty"]:.0f}' if s["difficulty"] else "-",
-            acc=s["shares_accepted"], rej=s["shares_rejected"], best=s["best_share_zeros"],
-            up=f"{up//3600}h {up%3600//60}m {up%60}s",
-            togcls="stop" if c["mining_on"] else "",
-            togtxt="Stoppen" if c["mining_on"] else "Starten",
-            onoff="ein" if c["mining_on"] else "aus",
-            maxthreads=(os.cpu_count() or 1),
-            threads=c["threads"], worker=c["worker_name"], btc=c["btc_address"],
-            poolurl=c["pool_url"], poolport=c["pool_port"],
-            suggestdiff=("%g" % c.get("suggest_diff", 0)),
-            log="\n".join(reversed(s["log"])) or "(warte auf Ereignisse)",
-        ).encode()
+        # Fertig formatierte Anzeige-Werte — von SSE und Polling-Fallback genutzt.
+        if self.path=="/api/view":
+            return self._json(200, state_view())
+        # Server-Sent-Events: haelt die Verbindung offen und schiebt alle 2 s den
+        # aktuellen Zustand. ThreadingHTTPServer gibt jedem Client einen eigenen
+        # (Daemon-)Thread, ein blockierender Loop hier ist also unkritisch.
+        if self.path=="/api/events":
+            self.send_response(200)
+            self.send_header("Content-Type","text/event-stream")
+            self.send_header("Cache-Control","no-cache")
+            self.send_header("Connection","keep-alive")
+            self.send_header("X-Accel-Buffering","no")  # Proxy nicht puffern lassen
+            self.end_headers()
+            try:
+                while True:
+                    payload=json.dumps(state_view())
+                    self.wfile.write(f"data: {payload}\n\n".encode())
+                    self.wfile.flush()
+                    time.sleep(2)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+            return
+        page=render_page().encode()
         self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8")
-        self.send_header("Content-Length",str(len(html))); self.end_headers(); self.wfile.write(html)
+        self.send_header("Content-Length",str(len(page))); self.end_headers(); self.wfile.write(page)
 
 def main():
     port=int(os.environ.get("WEB_PORT","8080"))
     if LIB is not None:
-        log(f"Hash-Backend: C-Library ({'SHA-NI' if LIB_HAS_NI else 'Scalar'}) — schnell.")
+        kind = "SHA-NI" if LIB_HAS_NI else "NEON x4" if LIB_HAS_NEON else "Scalar"
+        log(f"Hash-Backend: C-Library ({kind}) — schnell.")
     else:
         log("Hash-Backend: reines Python (Fallback) — libminer.so nicht gefunden.")
     with STATE_LOCK:
         STATE["backend"] = ("C/SHA-NI" if (LIB and LIB_HAS_NI)
+                            else "C/NEON x4" if (LIB and LIB_HAS_NEON)
                             else "C/Scalar" if LIB else "Python")
     with CONFIG_LOCK:
         if not CONFIG["btc_address"]:

@@ -77,13 +77,18 @@ dienen nur als Vorbelegung beim allerersten Start:
 
 - **Hash-Backend (C-Library)**: Der heiße Teil — der Nonce-Durchlauf mit
   SHA-256d — läuft nicht in Python, sondern in einer kompilierten C-Library
-  (`libminer.so`) mit **SHA-NI**-Hardwarebeschleunigung. Python ruft sie per
-  `ctypes` in Blöcken auf. Das bringt rund **20-30× mehr Hashrate** als reines
-  Python. Fehlt die Library, fällt die App automatisch auf einen (langsamen)
-  reinen Python-Pfad zurück. Das Dashboard zeigt an, welches Backend aktiv ist
-  (`C/SHA-NI`, `C/Scalar` oder `Python`). Die C-Library und der Python-Fallback
-  berechnen bit-identische Hashes — das ist verifiziert, damit gefundene Shares
-  garantiert vom Pool akzeptiert werden.
+  (`libminer.so`). Sie wählt zur Laufzeit den schnellsten verfügbaren Pfad:
+  - `C/SHA-NI` — x86 mit **SHA-NI**-Befehlen (z. B. Umbrel auf einem PC).
+  - `C/NEON x4` — ARM ohne Crypto-Extension (z. B. **Raspberry Pi 4**): vier
+    Nonces werden gleichzeitig in 128-Bit-NEON-Registern gehasht.
+  - `C/Scalar` — portabler Fallback, wenn keine Beschleunigung greift.
+  - `Python` — reiner Python-Pfad, falls `libminer.so` ganz fehlt.
+
+  Python ruft die Library per `ctypes` in Blöcken auf; die Blockgröße wird
+  automatisch nachgeregelt (ein Aufruf zielt auf ~0,3 s). Alle Pfade berechnen
+  **bit-identische** Hashes — gegen SHA-NI, NEON und den Python-Pfad verifiziert,
+  damit gefundene Shares garantiert vom Pool akzeptiert werden. Das aktive
+  Backend steht im Dashboard.
 - **Stratum-Client**: TCP zum Pool, `mining.subscribe` + `mining.authorize`,
   dann Empfang von `mining.notify`-Jobs und `mining.set_difficulty`.
 - **Job → Header**: Aus Coinbase-Teilen + Extranonce wird die Coinbase gebaut,
@@ -91,9 +96,29 @@ dienen nur als Vorbelegung beim allerersten Start:
   (Die Byte-Order-Logik ist gegen den echten Bitcoin-Block 100000 verifiziert.)
 - **Mining**: Jeder Thread durchsucht den Nonce-Raum mit eigener Extranonce2 und
   reicht jeden Hash ein, der das Pool-Share-Target unterschreitet.
-- **Dashboard**: schlanke Web-UI (nur Python-Standardbibliothek), aktualisiert
-  sich alle 4 Sekunden, mit Live-Einstellungen und „bester Nullbit-Tiefe" als
-  Fortschrittsgefühl.
+- **Dashboard**: schlanke Web-UI (nur Python-Standardbibliothek). Die Live-Werte
+  kommen per **Server-Sent-Events** — die Seite lädt sich nicht mehr komplett neu
+  (kein Flackern, weniger Last auf schwacher Hardware; fällt auf Polling zurück,
+  falls ein Proxy den Stream puffert). Angezeigt werden u. a. Hashrate, Shares,
+  **CPU-Temperatur** (wichtig fürs Throttling am Pi) und die „beste Nullbit-Tiefe"
+  samt grob **entsprechender Difficulty** als Fortschrittsgefühl.
+
+## Auf einem Raspberry Pi (ohne Umbrel)
+
+Das Image wird von der CI-Pipeline auch für **arm64** gebaut, du musst auf dem
+Pi also nichts kompilieren — nur ziehen und starten. Auf dem Pi 4 nutzt die App
+automatisch den 4-fach-NEON-Pfad (Backend `C/NEON x4` im Dashboard):
+
+```
+docker compose -f docker-compose.raspi.yml up -d
+# Dashboard: http://<pi-ip>:8087
+```
+
+Vorher in `docker-compose.raspi.yml` die eigene `BTC_ADDRESS` eintragen. Anders
+als unter Umbrel gibt es hier keinen app_proxy — der Dashboard-Port wird direkt
+veröffentlicht, also nur im vertrauten Heimnetz betreiben. Ohne aktive Kühlung
+lohnt ein Blick auf die CPU-Temperatur im Dashboard; bei Throttling die Threads
+bewusst kleiner setzen.
 
 ## Sicherheit / Fairness
 
