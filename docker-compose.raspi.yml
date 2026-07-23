@@ -12,7 +12,7 @@
 # wird direkt veroeffentlicht. Nur im vertrauten Heimnetz exponieren.
 services:
   miner:
-    image: ghcr.io/cfrey-de/umbrelminer:1.0.5
+    image: ghcr.io/cfrey-de/umbrelminer:1.0.6
     restart: unless-stopped
     stop_grace_period: 10s
     ports:

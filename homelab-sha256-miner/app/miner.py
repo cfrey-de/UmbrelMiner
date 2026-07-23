@@ -36,7 +36,7 @@ def _load_lib():
             ctypes.POINTER(ctypes.c_uint32), ctypes.c_char_p, ctypes.c_char_p,
             ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64,
             ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint64),
-            ctypes.POINTER(ctypes.c_int)]
+            ctypes.POINTER(ctypes.c_int), ctypes.c_char_p]
         lib.miner_search.restype = ctypes.c_int
         try:
             ni = lib.miner_init()
@@ -114,7 +114,7 @@ STATE = {
     "connected": False, "difficulty": 0.0, "job_id": None,
     "hashrate": 0.0, "active_threads": 0,
     "shares_accepted": 0, "shares_rejected": 0, "shares_found": 0,
-    "best_share_zeros": 0, "last_share_time": None,
+    "best_share_zeros": 0, "best_share_diff": 0.0, "last_share_time": None,
     "started": time.time(), "log": [], "_thr": {},
 }
 STATE_LOCK = threading.Lock()
@@ -149,10 +149,19 @@ def build_header(job, merkle_root, ntime, nonce):
             + struct.pack("<I", int(job["nbits"], 16))
             + struct.pack("<I", nonce))
 
+# bdiff-1-Target (ckpool/Bitcoin): Share-Difficulty = DIFF1 / Hashwert.
+DIFF1 = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
+
 def target_from_difficulty(diff):
-    diff1 = 0x00000000FFFF0000000000000000000000000000000000000000000000000000
     if diff <= 0: diff = 1e-9
-    return int(diff1 / diff)
+    return int(DIFF1 / diff)
+
+def share_diff_from_hash(hash_be):
+    # hash_be = 32-Byte big-endian SHA-Ausgabe (wie von der C-Lib). Als Zahl
+    # gilt sie little-endian (Index 31 = hoechstwertiges Byte), passend zum
+    # Target-Vergleich. Exakte Share-Difficulty = DIFF1 / Hashwert.
+    val = int.from_bytes(hash_be, "little")
+    return (DIFF1 / val) if val else 0.0
 
 def leading_zero_bits(n):
     return 256 if n == 0 else 256 - n.bit_length()
@@ -314,6 +323,7 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
             LIB.miner_midstate(hdr64, mid)
             found = ctypes.c_uint32(0); hd = ctypes.c_uint64(0)
             bz = ctypes.c_int(0)
+            best_hash = ctypes.create_string_buffer(32)  # kleinster Hash je Aufruf
             nonce = worker_id
             # Hashes pro C-Aufruf. Adaptiv nachgeregelt, sodass ein Aufruf ~0,3 s
             # dauert: schnelle Backends (SHA-NI) wuerden bei festem CHUNK zu oft
@@ -329,9 +339,10 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
                 hit = LIB.miner_search(mid, tail16, target_le,
                                        nonce, step, cur_chunk,
                                        ctypes.byref(found), ctypes.byref(hd),
-                                       ctypes.byref(bz))
+                                       ctypes.byref(bz), best_hash)
                 dt = time.time() - t0
                 done = hd.value
+                sdiff = share_diff_from_hash(best_hash.raw)  # exakte Difficulty
                 # CHUNK sanft Richtung Zieldauer ziehen (gleitender Mittelwert).
                 if dt > 0.001:
                     ideal = cur_chunk * (TARGET_DT / dt)
@@ -339,6 +350,8 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
                 with STATE_LOCK:
                     if bz.value > STATE["best_share_zeros"]:
                         STATE["best_share_zeros"] = bz.value
+                    if sdiff > STATE["best_share_diff"]:
+                        STATE["best_share_diff"] = sdiff
                     STATE["_thr"][worker_id] = done / max(1e-6, dt)
                     STATE["hashrate"] = sum(STATE["_thr"].values())
                 last_report = time.time()
@@ -367,8 +380,10 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
                 h = sha256d(build_header(job, merkle_root, ntime, nonce))
                 hi = int.from_bytes(h, "little"); batch += 1
                 zb = leading_zero_bits(hi)
+                sdiff = (DIFF1 / hi) if hi else 0.0   # exakte Share-Difficulty
                 with STATE_LOCK:
                     if zb > STATE["best_share_zeros"]: STATE["best_share_zeros"] = zb
+                    if sdiff > STATE["best_share_diff"]: STATE["best_share_diff"] = sdiff
                 if hi <= share_target:
                     with STATE_LOCK:
                         STATE["shares_found"] += 1; STATE["last_share_time"] = time.time()
@@ -628,16 +643,9 @@ def read_cpu_temp():
             continue
     return None
 
-def diff_from_zeros(z):
-    # Naeherung: Difficulty-1-Target entspricht ~32 fuehrenden Nullbits; jedes
-    # weitere Nullbit verdoppelt die Difficulty grob. Auf Faktor 2 genau, weil
-    # die Bits unterhalb des Nullblocks ignoriert werden — reicht als Gefuehl
-    # dafuer, "wie gut" der beste bisher gesehene Hash war.
-    if not z or z < 32: return 0.0
-    return 2.0 ** (z - 32)
-
 def fmt_diff(d):
     if d <= 0: return "-"
+    if d < 1: return f"{d:.3g}"          # Bruchteile (z. B. 0.125) sauf ~3 Stellen
     for u in ["", "k", "M", "G", "T", "P"]:
         if d < 1000: return (f"{d:.2f}" if not u else f"{d:.1f}{u}")
         d /= 1000
@@ -647,7 +655,7 @@ def state_view():
     with STATE_LOCK: s = {k: v for k, v in STATE.items() if k != "_thr"}
     with CONFIG_LOCK: c = dict(CONFIG)
     up = int(time.time() - s["started"])
-    z = s["best_share_zeros"]
+    z = s["best_share_zeros"]; bd = s.get("best_share_diff", 0.0)
     return {
         "minestate": "Mining laeuft" if c["mining_on"] else "Mining pausiert",
         "mining_on": bool(c["mining_on"]),
@@ -661,7 +669,7 @@ def state_view():
         "athreads": s["active_threads"],
         "diff": f'{s["difficulty"]:.0f}' if s["difficulty"] else "-",
         "acc": s["shares_accepted"], "rej": s["shares_rejected"],
-        "best": (f"{z} (≈ Diff {fmt_diff(diff_from_zeros(z))})" if z else "0"),
+        "best": (f"{z} (Diff {fmt_diff(bd)})" if z else "0"),
         "up": f"{up//3600}h {up%3600//60}m {up%60}s",
         "temp": (f"{t:.0f} °C" if (t := read_cpu_temp()) is not None else "—"),
         "log": "\n".join(reversed(s["log"])) or "(warte auf Ereignisse)",
@@ -685,6 +693,16 @@ def render_page():
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*a): pass
+    def handle(self):
+        # Bricht ein Client (Browser, SSE-Reconnect) die Verbindung ab, wirft der
+        # Basis-Handler beim Lesen der naechsten Request-Zeile einen
+        # ConnectionResetError/BrokenPipe — ohne Behandlung spuckt socketserver
+        # dafuer einen Traceback ins Log. Das ist voellig harmlos: einfach
+        # schlucken, damit das Log sauber bleibt.
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError, TimeoutError, OSError):
+            pass
     def _json(self,code,obj):
         b=json.dumps(obj).encode()
         self.send_response(code); self.send_header("Content-Type","application/json")

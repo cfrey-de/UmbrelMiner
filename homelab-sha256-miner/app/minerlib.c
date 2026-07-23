@@ -113,7 +113,7 @@ static int neon_selftest(void);
 static int search_neon(const uint32_t *mid, const uint8_t *tail,
                        const uint8_t *target32, uint32_t start, uint32_t stride,
                        uint64_t count, uint32_t *found_nonce,
-                       uint64_t *hashes_done, int *best_zeros);
+                       uint64_t *hashes_done, int *best_zeros, uint8_t *best_hash);
 #endif
 
 // SHA-NI per Funktionstest erkennen (robust auch in VMs, wo CPUID-Flag fehlt).
@@ -184,16 +184,20 @@ static inline void state_to_out(const uint32_t st[8], uint8_t out[32]){
     }
 }
 
-// Einen fertigen Hash pruefen: fuehrende Nullbits zaehlen (fuer die Anzeige)
-// und gegen das Target vergleichen. Von skalarem UND NEON-Pfad genutzt, damit
-// die (bereits verifizierte) Vergleichslogik garantiert identisch ist.
-static inline int check_out(const uint8_t out[32], const uint8_t target32[32], int *best){
+// Einen fertigen Hash pruefen: fuehrende Nullbits zaehlen (fuer die Anzeige),
+// den kleinsten gesehenen Hash mitfuehren (fuer die EXAKTE Share-Difficulty,
+// die Python als diff1/hash berechnet) und gegen das Target vergleichen. Von
+// skalarem UND NEON-Pfad genutzt, damit die (bereits verifizierte) Logik
+// garantiert identisch ist.
+static inline int check_out(const uint8_t out[32], const uint8_t target32[32],
+                            int *best, uint8_t best_hash[32]){
     int zeros=0;
     for(int b=31;b>=0;b--){
         if(out[b]==0){ zeros+=8; continue; }
         uint8_t v=out[b]; while((v&0x80)==0){ zeros++; v<<=1; } break;
     }
     if(zeros>*best) *best=zeros;
+    if(le_leq(out,best_hash)) memcpy(best_hash,out,32);  // kleinster Hash bisher
     return le_leq(out,target32);
 }
 
@@ -203,25 +207,28 @@ static inline int check_out(const uint8_t out[32], const uint8_t target32[32], i
 // Bei Treffer: schreibt Gewinner-Nonce nach *found_nonce, gibt 1 zurueck.
 // Kein Treffer: gibt 0 zurueck. *hashes_done zaehlt tatsaechlich gerechnete Hashes.
 // Zusaetzlich: *best_zeros = meiste gesehene fuehrende Nullbits (fuer Anzeige).
+// best_hash (32 Byte, big-endian SHA-Ausgabe) wird mit dem kleinsten Hash
+// dieses Aufrufs gefuellt — Python bildet daraus die exakte Share-Difficulty.
 int miner_search(const uint32_t *mid, const uint8_t *tail,
                  const uint8_t *target32,
                  uint32_t start, uint32_t stride, uint64_t count,
                  uint32_t *found_nonce, uint64_t *hashes_done,
-                 int *best_zeros){
+                 int *best_zeros, uint8_t *best_hash){
 #if MINER_ARM_NEON
     // Auf ARM den 4-fach-NEON-Pfad nehmen, sofern verifiziert.
     if(g_have_neon)
         return search_neon(mid,tail,target32,start,stride,count,
-                           found_nonce,hashes_done,best_zeros);
+                           found_nonce,hashes_done,best_zeros,best_hash);
 #endif
     uint8_t out[32];
     uint64_t done=0;
     int best=*best_zeros;
+    memset(best_hash,0xff,32);
     uint64_t n=start;
     for(uint64_t i=0;i<count;i++){
         hash_one(mid,tail,(uint32_t)n,out);
         done++;
-        if(check_out(out,target32,&best)){
+        if(check_out(out,target32,&best,best_hash)){
             *found_nonce=(uint32_t)n; *hashes_done=done; *best_zeros=best;
             return 1;
         }
@@ -337,8 +344,9 @@ static void neon_hash4(const uint32_t mid[8], const uint8_t tail[16],
 static int search_neon(const uint32_t *mid, const uint8_t *tail,
                        const uint8_t *target32, uint32_t start, uint32_t stride,
                        uint64_t count, uint32_t *found_nonce,
-                       uint64_t *hashes_done, int *best_zeros){
+                       uint64_t *hashes_done, int *best_zeros, uint8_t *best_hash){
     uint64_t done=0; int best=*best_zeros; uint64_t n=start;
+    memset(best_hash,0xff,32);
     while(done<count){
         int want=(int)((count-done<4)?(count-done):4);
         uint32_t ns[4]={0,0,0,0}, lanes[4]={0,0,0,0}; int nl=0;
@@ -351,7 +359,7 @@ static int search_neon(const uint32_t *mid, const uint8_t *tail,
         neon_hash4(mid,tail,ns,outs);
         for(int k=0;k<nl;k++){
             done++;
-            if(check_out(outs[k],target32,&best)){
+            if(check_out(outs[k],target32,&best,best_hash)){
                 *found_nonce=lanes[k]; *hashes_done=done; *best_zeros=best;
                 return 1;
             }

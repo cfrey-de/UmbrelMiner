@@ -101,7 +101,8 @@ dienen nur als Vorbelegung beim allerersten Start:
   (kein Flackern, weniger Last auf schwacher Hardware; fällt auf Polling zurück,
   falls ein Proxy den Stream puffert). Angezeigt werden u. a. Hashrate, Shares,
   **CPU-Temperatur** (wichtig fürs Throttling am Pi) und die „beste Nullbit-Tiefe"
-  samt grob **entsprechender Difficulty** als Fortschrittsgefühl.
+  samt der **exakt entsprechenden Share-Difficulty** (`DIFF1 / bester Hash`, in
+  der C-Lib mitgeführt) als Fortschrittsgefühl.
 
 ## Auf einem Raspberry Pi (ohne Umbrel)
 
