@@ -59,6 +59,7 @@ def default_config():
         "btc_address": os.environ.get("BTC_ADDRESS", "").strip(),
         "worker_name": os.environ.get("WORKER_NAME", "umbrel").strip(),
         "threads":     int(os.environ.get("THREADS") or (os.cpu_count() or 1)),
+        "suggest_diff": float(os.environ.get("SUGGEST_DIFF", "1000") or 0),
         "mining_on":   True,
     }
 
@@ -72,6 +73,8 @@ def load_config():
         pass
     cfg["threads"]   = max(1, min(256, int(cfg["threads"])))
     cfg["pool_port"] = int(cfg["pool_port"])
+    try: cfg["suggest_diff"] = max(0.0, float(cfg["suggest_diff"]))
+    except Exception: cfg["suggest_diff"] = 0.0
     return cfg
 
 def save_config(cfg):
@@ -138,6 +141,7 @@ class Stratum:
         self.extranonce1 = b""; self.extranonce2_size = 4
         self.job = None; self.difficulty = 1.0
         self.lock = threading.Lock()
+        self.pending = {}   # msg_id -> method, um Server-Antworten zuzuordnen
 
     def connect(self):
         log(f"Verbinde mit {self.host}:{self.port} ...")
@@ -157,7 +161,9 @@ class Stratum:
         with STATE_LOCK: STATE["connected"] = False
 
     def send(self, method, params):
-        obj = {"id": self.msg_id, "method": method, "params": params}
+        mid = self.msg_id
+        self.pending[mid] = method
+        obj = {"id": mid, "method": method, "params": params}
         self.msg_id += 1
         self.sock.sendall((json.dumps(obj) + "\n").encode())
 
@@ -177,6 +183,14 @@ class Stratum:
         self.send("mining.authorize", [user, "x"])
         log(f"subscribe + authorize (User: {user})")
 
+    def suggest_difficulty(self, diff):
+        # Dem Pool eine gewuenschte (niedrigere) Share-Difficulty vorschlagen,
+        # damit CPU/Raspi ueberhaupt Shares einreichen. Der Pool darf den Wert
+        # auf sein erlaubtes Minimum anheben — dann wirkt es nur teilweise.
+        if diff and diff > 0:
+            self.send("mining.suggest_difficulty", [diff])
+            log(f"Wunsch-Difficulty an Pool gesendet: {diff:g}")
+
     def handle(self, msg):
         if msg.get("method") == "mining.notify":
             self._on_notify(msg["params"])
@@ -185,19 +199,31 @@ class Stratum:
             with STATE_LOCK: STATE["difficulty"] = self.difficulty
             log(f"Neue Difficulty: {self.difficulty}")
         elif "result" in msg:
+            # Antwort auf eine unserer Anfragen — anhand der id der Methode
+            # zuordnen. Nur echte mining.submit-Antworten sind Shares (frueher
+            # wurde jede "result: true"-Antwort, auch die von mining.authorize,
+            # faelschlich als akzeptierter Share gezaehlt).
+            method = self.pending.pop(msg.get("id"), None)
             r = msg["result"]
-            if isinstance(r, list) and len(r) >= 3 and isinstance(r[1], str):
-                try:
-                    self.extranonce1 = binascii.unhexlify(r[1])
-                    self.extranonce2_size = int(r[2])
-                    log(f"extranonce1={r[1]} size={self.extranonce2_size}")
-                except Exception: pass
-            elif r is True:
-                with STATE_LOCK: STATE["shares_accepted"] += 1
-                log("Share AKZEPTIERT!")
-            elif r is False:
-                with STATE_LOCK: STATE["shares_rejected"] += 1
-                log("Share abgelehnt.")
+            if method == "mining.subscribe":
+                if isinstance(r, list) and len(r) >= 3 and isinstance(r[1], str):
+                    try:
+                        self.extranonce1 = binascii.unhexlify(r[1])
+                        self.extranonce2_size = int(r[2])
+                        log(f"extranonce1={r[1]} size={self.extranonce2_size}")
+                    except Exception: pass
+            elif method == "mining.authorize":
+                if r is True:
+                    log("Autorisierung erfolgreich.")
+                else:
+                    log(f"AUTORISIERUNG ABGELEHNT (Adresse gueltig?): {msg.get('error')}")
+            elif method == "mining.submit":
+                if r is True:
+                    with STATE_LOCK: STATE["shares_accepted"] += 1
+                    log("Share AKZEPTIERT!")
+                else:
+                    with STATE_LOCK: STATE["shares_rejected"] += 1
+                    log(f"Share abgelehnt: {msg.get('error')}")
 
     def _on_notify(self, p):
         job = {"job_id":p[0],"prevhash":p[1],"coinb1":p[2],"coinb2":p[3],
@@ -320,7 +346,8 @@ class Controller(threading.Thread):
         self._stopall = threading.Event()
 
     def _conn_key(self, cfg):
-        return (cfg["pool_url"], cfg["pool_port"], cfg["btc_address"], cfg["worker_name"])
+        return (cfg["pool_url"], cfg["pool_port"], cfg["btc_address"],
+                cfg["worker_name"], cfg.get("suggest_diff", 0))
 
     def current_user(self):
         with CONFIG_LOCK:
@@ -367,6 +394,7 @@ class Controller(threading.Thread):
                     self.strat = Stratum(cfg["pool_url"], cfg["pool_port"])
                     self.strat.connect()
                     self.strat.subscribe_authorize(cfg["btc_address"], cfg["worker_name"])
+                    self.strat.suggest_difficulty(cfg.get("suggest_diff", 0))
                     self.applied = self._conn_key(cfg)
                     threading.Thread(target=self._rx_loop, args=(self.strat,), daemon=True).start()
                 except Exception as e:
@@ -447,6 +475,8 @@ PAGE = """<!doctype html><html lang=de><head><meta charset=utf-8>
    <div><label>Pool-Host</label><input id=poolurl value="{poolurl}"></div>
    <div><label>Pool-Port</label><input id=poolport type=number value="{poolport}"></div>
  </div>
+ <label>Wunsch-Difficulty (0 = Pool entscheiden lassen; Pool kann nach oben begrenzen)</label>
+ <input id=suggestdiff type=number min=0 step=any value="{suggestdiff}">
  <button type=submit>Einstellungen speichern &amp; anwenden</button>
  <span id=msg style="margin-left:12px;color:#4ade80;font-size:13px"></span>
 </form>
@@ -461,7 +491,8 @@ async function save(e){{
     worker_name:document.getElementById('worker').value,
     btc_address:document.getElementById('btc').value,
     pool_url:document.getElementById('poolurl').value,
-    pool_port:parseInt(document.getElementById('poolport').value)
+    pool_port:parseInt(document.getElementById('poolport').value),
+    suggest_diff:parseFloat(document.getElementById('suggestdiff').value)
   }};
   const r=await fetch('/api/config',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}});
   document.getElementById('msg').textContent = r.ok ? 'Gespeichert.' : 'Fehler.';
@@ -502,6 +533,9 @@ class Handler(BaseHTTPRequestHandler):
                 if "btc_address" in data: CONFIG["btc_address"]=str(data["btc_address"]).strip()
                 if "pool_url" in data:    CONFIG["pool_url"]=str(data["pool_url"]).strip()
                 if "pool_port" in data:   CONFIG["pool_port"]=int(data["pool_port"])
+                if "suggest_diff" in data:
+                    try: CONFIG["suggest_diff"]=max(0.0,float(data["suggest_diff"]))
+                    except Exception: pass
                 save_config(CONFIG)
             log("Einstellungen aktualisiert (via Dashboard).")
             return self._json(200,{"ok":True})
@@ -538,6 +572,7 @@ class Handler(BaseHTTPRequestHandler):
             maxthreads=(os.cpu_count() or 1),
             threads=c["threads"], worker=c["worker_name"], btc=c["btc_address"],
             poolurl=c["pool_url"], poolport=c["pool_port"],
+            suggestdiff=("%g" % c.get("suggest_diff", 0)),
             log="\n".join(reversed(s["log"])) or "(warte auf Ereignisse)",
         ).encode()
         self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8")

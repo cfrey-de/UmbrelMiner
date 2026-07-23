@@ -13,7 +13,7 @@ services:
     # Fertiges Multi-Arch-Image aus der GitHub Container Registry. Es wird vom
     # Workflow .github/workflows/build-image.yml gebaut und gepusht (der
     # Dockerfile in ./app dient nur noch als Bauquelle fuer diesen Workflow).
-    image: ghcr.io/cfrey-de/umbrelminer:1.0.2
+    image: ghcr.io/cfrey-de/umbrelminer:1.0.3
     restart: on-failure
     stop_grace_period: 10s
     environment:
@@ -24,6 +24,10 @@ services:
       WORKER_NAME: "umbrel"
       POOL_URL: "solo.ckpool.org"
       POOL_PORT: "3333"
+      # Gewuenschte Share-Difficulty (0 = Pool entscheiden lassen). Niedriger =
+      # haeufiger Shares (damit Worker in den Pool-Stats auftauchen); der Pool
+      # kann den Wert aber auf sein Minimum anheben. Auch live im Dashboard.
+      SUGGEST_DIFF: "1000"
       # Threads leer lassen = alle verfügbaren Kerne nutzen.
       # Alle diese Werte sind auch live im Dashboard änderbar; die dort
       # gespeicherten Einstellungen (in /data/config.json) haben Vorrang.
