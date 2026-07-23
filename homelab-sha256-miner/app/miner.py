@@ -141,7 +141,9 @@ class Stratum:
         self.extranonce1 = b""; self.extranonce2_size = 4
         self.job = None; self.difficulty = 1.0
         self.lock = threading.Lock()
+        self.send_lock = threading.Lock()  # send() kommt aus mehreren Threads
         self.pending = {}   # msg_id -> method, um Server-Antworten zuzuordnen
+        self.wanted_diff = 0.0  # wird erst NACH erfolgreicher Autorisierung gesendet
 
     def connect(self):
         log(f"Verbinde mit {self.host}:{self.port} ...")
@@ -158,14 +160,18 @@ class Stratum:
         try:
             if self.sock: self.sock.close()
         except Exception: pass
+        self.pending.clear()
         with STATE_LOCK: STATE["connected"] = False
 
     def send(self, method, params):
-        mid = self.msg_id
-        self.pending[mid] = method
-        obj = {"id": mid, "method": method, "params": params}
-        self.msg_id += 1
-        self.sock.sendall((json.dumps(obj) + "\n").encode())
+        # Alle Worker-Threads submitten ueber denselben Socket — ohne Lock
+        # koennten sich msg_ids doppeln und sendall-Schreibvorgaenge verschraenken.
+        with self.send_lock:
+            mid = self.msg_id
+            self.msg_id += 1
+            self.pending[mid] = method
+            obj = {"id": mid, "method": method, "params": params}
+            self.sock.sendall((json.dumps(obj) + "\n").encode())
 
     def recv_lines(self):
         while b"\n" not in self.buf:
@@ -187,6 +193,11 @@ class Stratum:
         # Dem Pool eine gewuenschte (niedrigere) Share-Difficulty vorschlagen,
         # damit CPU/Raspi ueberhaupt Shares einreichen. Der Pool darf den Wert
         # auf sein erlaubtes Minimum anheben — dann wirkt es nur teilweise.
+        #
+        # WICHTIG: Erst nach erfolgreicher Autorisierung aufrufen (siehe
+        # handle()). ckpool autorisiert asynchron und verwirft ein
+        # suggest_difficulty von noch nicht autorisierten Clients kommentarlos —
+        # zu frueh gesendet ging der Wunsch je nach Timing mal durch, mal nicht.
         if diff and diff > 0:
             self.send("mining.suggest_difficulty", [diff])
             log(f"Wunsch-Difficulty an Pool gesendet: {diff:g}")
@@ -215,6 +226,7 @@ class Stratum:
             elif method == "mining.authorize":
                 if r is True:
                     log("Autorisierung erfolgreich.")
+                    self.suggest_difficulty(self.wanted_diff)
                 else:
                     log(f"AUTORISIERUNG ABGELEHNT (Adresse gueltig?): {msg.get('error')}")
             elif method == "mining.submit":
@@ -238,6 +250,10 @@ class Stratum:
 # ------------------------------- Mining-Worker ------------------------------
 def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
     last_report = time.time(); batch = 0
+    # Zaehler fuer erschoepfte Nonce-Raeume: fliesst in die Extranonce2 ein,
+    # damit nach einem kompletten 32-Bit-Durchlauf NEUE Header entstehen statt
+    # denselben Raum bis zum naechsten Job identisch nochmal zu hashen.
+    en2_round = 0
     while not stop_evt.is_set():
         with strat.lock:
             job = strat.job; en1 = strat.extranonce1
@@ -245,7 +261,10 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
         if not job:
             time.sleep(0.2); continue
         nthreads = get_nthreads()
-        extranonce2 = struct.pack("<I", worker_id)[:en2_size].ljust(en2_size, b"\x00")
+        # worker_id in den unteren Bits, Runden-Zaehler darueber (Threads sind
+        # auf 256 begrenzt) — auf die vom Pool erlaubte Breite maskiert.
+        en2_val = (worker_id + 256 * en2_round) & ((1 << (8 * en2_size)) - 1)
+        extranonce2 = en2_val.to_bytes(en2_size, "little")
         merkle_root = build_coinbase_and_merkle(job, en1, extranonce2)
         ntime = int(job["ntime"], 16)
         share_target = target_from_difficulty(diff)
@@ -254,10 +273,6 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
 
         if LIB is not None:
             # --- Schneller Pfad: C-Library rechnet den Nonce-Durchlauf ---
-            # Header-Prefix (die ersten 64 Byte) und Tail (16 Byte) bauen.
-            header_prefix = (struct.pack("<I", int(job["version"], 16))
-                             + swap32(binascii.unhexlify(job["prevhash"]))
-                             + merkle_root)         # = 4+32+28? nein: 4+32+32=68
             # Der 80-Byte-Header ist version(4)+prev(32)+merkle(32)+time(4)+bits(4)+nonce(4).
             # Erste 64 Byte = version+prev+merkle[0:28].  Tail(16) = merkle[28:32]+time+bits+nonce.
             full_wo_nonce = (struct.pack("<I", int(job["version"], 16))
@@ -301,7 +316,8 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
                     nonce = w + step   # hinter dem Treffer weitersuchen
                 else:
                     nonce += step * CHUNK
-                if nonce > 0xffffffff: break
+                if nonce > 0xffffffff:
+                    en2_round += 1; break
         else:
             # --- Fallback: reines Python (langsam, aber funktioniert ueberall) ---
             nonce = worker_id
@@ -324,7 +340,8 @@ def mine_worker(strat, worker_id, get_nthreads, get_user, stop_evt):
                     except Exception as e:
                         log(f"Submit-Fehler: {e}")
                 nonce += step
-                if nonce > 0xffffffff: break
+                if nonce > 0xffffffff:
+                    en2_round += 1; break
                 if batch >= 20000:
                     now = time.time(); dt = now - last_report
                     if dt > 0:
@@ -385,16 +402,23 @@ class Controller(threading.Thread):
             with CONFIG_LOCK: cfg = dict(CONFIG)
             if not cfg["mining_on"]:
                 if self.workers: self._stop_all_workers()
-                if self.strat: self.strat.close(); self.strat=None; self.applied=None
+                if self.strat:
+                    old, self.strat = self.strat, None
+                    old.close(); self.applied=None
                 time.sleep(0.5); continue
             if self.strat is None or self.applied != self._conn_key(cfg):
                 if self.workers: self._stop_all_workers()
-                if self.strat: self.strat.close()
+                # Erst abhaengen, dann schliessen: so erkennt der alte rx-Thread
+                # sich sicher als veraltet und pfuscht nicht in den neuen Zustand.
+                old, self.strat = self.strat, None
+                if old: old.close()
                 try:
                     self.strat = Stratum(cfg["pool_url"], cfg["pool_port"])
+                    # Wunsch-Difficulty merken — gesendet wird sie erst, wenn die
+                    # authorize-Antwort da ist (sonst ignoriert ckpool sie).
+                    self.strat.wanted_diff = cfg.get("suggest_diff", 0)
                     self.strat.connect()
                     self.strat.subscribe_authorize(cfg["btc_address"], cfg["worker_name"])
-                    self.strat.suggest_difficulty(cfg.get("suggest_diff", 0))
                     self.applied = self._conn_key(cfg)
                     threading.Thread(target=self._rx_loop, args=(self.strat,), daemon=True).start()
                 except Exception as e:
@@ -409,9 +433,14 @@ class Controller(threading.Thread):
                 for msg in strat.recv_lines():
                     strat.handle(msg)
         except Exception as e:
-            log(f"Empfang beendet: {e}")
-            with STATE_LOCK: STATE["connected"]=False
-            if strat is self.strat: self.applied=None
+            # Nur reagieren, wenn das noch die AKTUELLE Verbindung ist. Beim
+            # Verbindungswechsel stirbt der alte rx-Thread erst, nachdem die
+            # neue Verbindung schon steht — der wuerde sonst faelschlich
+            # "getrennt" anzeigen, obwohl die neue Verbindung Jobs liefert.
+            if strat is self.strat:
+                log(f"Empfang beendet: {e}")
+                with STATE_LOCK: STATE["connected"]=False
+                self.applied=None
 
 CONTROLLER = Controller()
 
@@ -527,15 +556,21 @@ class Handler(BaseHTTPRequestHandler):
                 data=json.loads(self.rfile.read(ln).decode())
             except Exception:
                 return self._json(400,{"error":"bad json"})
+            # Erst ALLE Werte validieren, dann anwenden — ein ungueltiges Feld
+            # (z. B. leerer Port -> null) darf keine halbe Config hinterlassen
+            # und keinen unbehandelten Traceback im Handler ausloesen.
+            upd = {}
+            try:
+                if "threads" in data:     upd["threads"]=max(1,min(256,int(data["threads"])))
+                if "worker_name" in data: upd["worker_name"]=str(data["worker_name"]).strip()
+                if "btc_address" in data: upd["btc_address"]=str(data["btc_address"]).strip()
+                if "pool_url" in data:    upd["pool_url"]=str(data["pool_url"]).strip()
+                if "pool_port" in data:   upd["pool_port"]=int(data["pool_port"])
+                if "suggest_diff" in data: upd["suggest_diff"]=max(0.0,float(data["suggest_diff"]))
+            except (TypeError, ValueError):
+                return self._json(400,{"error":"ungueltiger Wert"})
             with CONFIG_LOCK:
-                if "threads" in data:     CONFIG["threads"]=max(1,min(256,int(data["threads"])))
-                if "worker_name" in data: CONFIG["worker_name"]=str(data["worker_name"]).strip()
-                if "btc_address" in data: CONFIG["btc_address"]=str(data["btc_address"]).strip()
-                if "pool_url" in data:    CONFIG["pool_url"]=str(data["pool_url"]).strip()
-                if "pool_port" in data:   CONFIG["pool_port"]=int(data["pool_port"])
-                if "suggest_diff" in data:
-                    try: CONFIG["suggest_diff"]=max(0.0,float(data["suggest_diff"]))
-                    except Exception: pass
+                CONFIG.update(upd)
                 save_config(CONFIG)
             log("Einstellungen aktualisiert (via Dashboard).")
             return self._json(200,{"ok":True})

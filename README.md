@@ -26,8 +26,10 @@ homelab-sha256-miner/
   ├── docker-compose.yml        <- Services (app_proxy + miner)
   ├── exports.sh                <- (leer)
   └── app/
-      ├── Dockerfile
-      └── miner.py
+      ├── Dockerfile            <- Multi-Stage-Build (C-Library + Runtime)
+      ├── entrypoint.sh         <- chown /data, dann Privilege-Drop per gosu
+      ├── minerlib.c            <- SHA-256d-Hotpath (SHA-NI / skalar)
+      └── miner.py              <- Stratum-Client, Steuerung, Dashboard
 ```
 
 Schritte:
