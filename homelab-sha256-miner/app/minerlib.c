@@ -14,7 +14,15 @@
 
 #include <stdint.h>
 #include <string.h>
+
+// SHA-NI/SSE gibt es nur auf x86. Auf anderen Architekturen (z. B. ARM/
+// Raspberry Pi) wird ausschliesslich der portable skalare Pfad kompiliert.
+#if defined(__x86_64__) || defined(__i386__)
+#define MINER_X86 1
 #include <immintrin.h>
+#else
+#define MINER_X86 0
+#endif
 
 static const uint32_t K[64] = {
 0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -50,7 +58,8 @@ static void compress_scalar(uint32_t st[8], const uint8_t blk[64]){
     st[0]+=a;st[1]+=b;st[2]+=c;st[3]+=d;st[4]+=e;st[5]+=f;st[6]+=g;st[7]+=h;
 }
 
-// ---- SHA-NI Kompression ----
+// ---- SHA-NI Kompression (nur x86) ----
+#if MINER_X86
 __attribute__((target("sha,sse4.1")))
 static void compress_ni(uint32_t st[8], const uint8_t data[64]){
     __m128i S0v,S1v,ABEF,CDGH,MSG,TMP,MSG0,MSG1,MSG2,MSG3;
@@ -79,6 +88,7 @@ static void compress_ni(uint32_t st[8], const uint8_t data[64]){
     _mm_storeu_si128((__m128i*)&st[0],_mm_blend_epi16(TMP,CDGH,0xF0));
     _mm_storeu_si128((__m128i*)&st[4],_mm_alignr_epi8(CDGH,TMP,8));
 }
+#endif // MINER_X86
 
 // Funktionszeiger, in miner_init() gesetzt
 static void (*compress_fn)(uint32_t[8], const uint8_t[64]) = compress_scalar;
@@ -87,13 +97,17 @@ static int g_have_ni = 0;
 // SHA-NI per Funktionstest erkennen (robust auch in VMs, wo CPUID-Flag fehlt).
 // Rueckgabe: 1 wenn SHA-NI aktiv, 0 wenn Fallback.
 int miner_init(void){
-    uint8_t blk[64]; memset(blk,0,64);
-    blk[0]='a';blk[1]='b';blk[2]='c';blk[3]=0x80; blk[63]=0x18;
-    uint32_t st[8]; memcpy(st,H0,32);
-    // Versuch SHA-NI; wenn die Instruktion nicht existiert, faengt der Aufrufer
-    // das ueber vorheriges CPU-Feature-Wissen ab. Hier optimistisch testen.
-    compress_ni(st,blk);
-    if(st[0]==0xba7816bf){ compress_fn=compress_ni; g_have_ni=1; return 1; }
+#if MINER_X86
+    // SHA-NI nur nutzen, wenn die CPU es laut CPUID wirklich kann — sonst wuerde
+    // die Instruktion eine SIGILL ausloesen. __builtin_cpu_supports deckt das ab.
+    if(__builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1")){
+        uint8_t blk[64]; memset(blk,0,64);
+        blk[0]='a';blk[1]='b';blk[2]='c';blk[3]=0x80; blk[63]=0x18;
+        uint32_t st[8]; memcpy(st,H0,32);
+        compress_ni(st,blk);
+        if(st[0]==0xba7816bf){ compress_fn=compress_ni; g_have_ni=1; return 1; }
+    }
+#endif
     compress_fn=compress_scalar; g_have_ni=0; return 0;
 }
 

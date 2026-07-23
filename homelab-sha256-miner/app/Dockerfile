@@ -2,9 +2,15 @@
 FROM gcc:13 AS build
 WORKDIR /build
 COPY minerlib.c .
-# -march=native waere riskant (Build-Host != Ziel-CPU). Wir aktivieren SHA-NI
-# und die noetigen SSE-Erweiterungen explizit und portabel.
-RUN gcc -O3 -msha -msse4.1 -mssse3 -fPIC -shared -o libminer.so minerlib.c
+# Auf x86 SHA-NI + noetige SSE-Erweiterungen aktivieren (die Laufzeit prueft per
+# CPUID, ob sie wirklich genutzt werden koennen). Auf ARM & Co. gibt es diese
+# Flags nicht — dort wird der portable skalare Pfad gebaut.
+RUN set -eux; arch="$(uname -m)"; \
+    if [ "$arch" = "x86_64" ] || [ "$arch" = "i686" ] || [ "$arch" = "i386" ]; then \
+        gcc -O3 -msha -msse4.1 -mssse3 -fPIC -shared -o libminer.so minerlib.c; \
+    else \
+        gcc -O3 -fPIC -shared -o libminer.so minerlib.c; \
+    fi
 
 FROM python:3.12-slim
 RUN useradd -m -u 1000 miner

@@ -10,8 +10,10 @@ services:
       APP_PORT: 8080
 
   miner:
-    build:
-      context: ./app
+    # Fertiges Multi-Arch-Image aus der GitHub Container Registry. Es wird vom
+    # Workflow .github/workflows/build-image.yml gebaut und gepusht (der
+    # Dockerfile in ./app dient nur noch als Bauquelle fuer diesen Workflow).
+    image: ghcr.io/cfrey-de/umbrelminer:1.0.0
     restart: on-failure
     stop_grace_period: 10s
     environment:
