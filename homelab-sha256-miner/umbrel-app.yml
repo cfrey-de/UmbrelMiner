@@ -1,0 +1,34 @@
+manifestVersion: 1
+id: homelab-sha256-miner
+category: bitcoin
+name: SHA-256d Solo-Miner
+version: "1.0.0"
+tagline: Lern-Solo-Miner mit vollständigem Stratum-Client und Web-Dashboard
+description: >-
+  Ein Lern- und Demonstrationsprojekt, das das komplette SHA-256d-Mining live
+  zeigt: Stratum-Verbindung, Job-Empfang, Nonce-Suche, Share-Berechnung und
+  Submission. Der heiße Nonce-Durchlauf läuft in einer kompilierten C-Library
+  mit SHA-NI-Beschleunigung (Fallback: reines Python).
+
+
+  Standardmäßig auf solo.ckpool.org konfiguriert. Vor der Nutzung trägt man im
+  Dashboard (oder in der docker-compose.yml) die eigene BTC-Auszahlungsadresse
+  ein — sie dient nur als Stratum-Benutzername, es wird kein privater Schlüssel
+  übertragen.
+
+
+  Ehrlicher Hinweis: Mit CPU-Leistung ist es auf echter Bitcoin-Difficulty
+  praktisch ausgeschlossen, einen Block zu finden. Der Wert liegt im Lernen, in
+  der Sichtbarkeit des Protokolls und der Mining-Pipeline.
+developer: Carsten Frey
+website: https://github.com/cfrey-de/UmbrelMiner
+dependencies: []
+repo: https://github.com/cfrey-de/UmbrelMiner
+support: https://github.com/cfrey-de/UmbrelMiner/issues
+port: 8080
+gallery: []
+path: ""
+defaultUsername: ""
+defaultPassword: ""
+submitter: Carsten Frey
+submission: https://github.com/cfrey-de/UmbrelMiner
