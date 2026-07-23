@@ -1,0 +1,32 @@
+version: "3.7"
+
+services:
+  # Der app_proxy ist von Umbrel vorgeschrieben: er routet und schützt den
+  # Zugriff auf die Web-UI der App. APP_HOST zeigt auf den Servicenamen des
+  # Miners, APP_PORT auf dessen Dashboard-Port.
+  app_proxy:
+    environment:
+      APP_HOST: homelab-sha256-miner_miner_1
+      APP_PORT: 8080
+
+  miner:
+    build:
+      context: ./app
+    restart: on-failure
+    stop_grace_period: 10s
+    environment:
+      # --- Diese Werte kann der Nutzer anpassen ---
+      # Bitcoin-Adresse = Stratum-Benutzername beim Pool.
+      # Vor der Nutzung durch die eigene Auszahlungsadresse ersetzen.
+      BTC_ADDRESS: "YOUR_BTC_ADDRESS"
+      WORKER_NAME: "umbrel"
+      POOL_URL: "solo.ckpool.org"
+      POOL_PORT: "3333"
+      # Threads leer lassen = alle verfügbaren Kerne nutzen.
+      # Alle diese Werte sind auch live im Dashboard änderbar; die dort
+      # gespeicherten Einstellungen (in /data/config.json) haben Vorrang.
+      THREADS: ""
+      WEB_PORT: "8080"
+      DATA_DIR: "/data"
+    volumes:
+      - ${APP_DATA_DIR}/data:/data
