@@ -35,6 +35,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: App-Version aus umbrel-app.yml lesen
+        id: ver
+        run: |
+          v="$(sed -n 's/^version:[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}.*/\1/p' homelab-sha256-miner/umbrel-app.yml)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "App-Version: $v"
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -42,5 +49,5 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/cfrey-de/umbrelminer:1.0.0
+            ghcr.io/cfrey-de/umbrelminer:${{ steps.ver.outputs.version }}
             ghcr.io/cfrey-de/umbrelminer:latest

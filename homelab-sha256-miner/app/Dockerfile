@@ -13,12 +13,21 @@ RUN set -eux; arch="$(uname -m)"; \
     fi
 
 FROM python:3.12-slim
-RUN useradd -m -u 1000 miner
+# gosu wird gebraucht, um im Entrypoint (als root) nach dem chown die Rechte
+# sauber auf den unprivilegierten miner-User fallen zu lassen.
+RUN useradd -m -u 1000 miner \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends gosu \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY miner.py /app/miner.py
 COPY --from=build /build/libminer.so /app/libminer.so
-USER miner
+COPY entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
 ENV WEB_PORT=8080
 ENV DATA_DIR=/data
 EXPOSE 8080
+# Der Entrypoint laeuft als root (chown /data), startet das Mining dann per
+# gosu als miner. Kein "USER miner" mehr im Dockerfile.
+ENTRYPOINT ["/app/entrypoint.sh"]
 CMD ["python3", "-u", "/app/miner.py"]
