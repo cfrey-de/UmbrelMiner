@@ -142,6 +142,11 @@ class Stratum:
     def connect(self):
         log(f"Verbinde mit {self.host}:{self.port} ...")
         self.sock = socket.create_connection((self.host, self.port), timeout=30)
+        # Der 30-s-Wert oben gilt nur fuers Verbinden. Fuer den laufenden Empfang
+        # einen grosszuegigen Timeout setzen: ckpool schickt oft nur ~alle 30 s
+        # etwas, ein zu knapper recv-Timeout wuerde staendig unnoetige Reconnects
+        # ausloesen. Erst nach langer echter Stille gilt die Verbindung als tot.
+        self.sock.settimeout(180)
         with STATE_LOCK: STATE["connected"] = True
         log("TCP-Verbindung steht.")
 
